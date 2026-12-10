@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NetworkExtension
 
@@ -8,6 +9,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var monitor: ExtensionMonitor?
     private var statusTimer: DispatchSourceTimer?
     private var platform: CapturePlatform = .qq
+    private let lifecycleKey = "tunnel.lifecycle.active.v1"
+    private var diagnosticTicks = 0
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         Task {
@@ -24,12 +27,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 monitor = nil
                 statusTimer?.cancel()
                 statusTimer = nil
+                AppGroup.defaults.set(false, forKey: lifecycleKey)
                 completionHandler(error)
             }
         }
     }
 
     private func startInternal() async throws {
+        if AppGroup.defaults.bool(forKey: lifecycleKey) {
+            SharedLog.append("诊断", "上次扩展未记录正常停止（可能崩溃或被系统终止）；请结合系统分析日志判断", source: .tunnel)
+        }
+        AppGroup.defaults.set(true, forKey: lifecycleKey)
+        SharedLog.append("诊断", "扩展进程 \(ProcessInfo.processInfo.processIdentifier) 启动；核心最多 128 会话，UDP 空闲 60 秒回收", source: .tunnel)
         let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
         let platform = CapturePlatform(rawValue: configuration["platform"] as? String ?? "qq") ?? .qq
         let passthrough = configuration["passthrough"] as? Bool ?? false
@@ -95,6 +104,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        SharedLog.append("诊断", "系统停止隧道：原因 \(reason.rawValue)", source: .tunnel)
+        AppGroup.defaults.set(false, forKey: lifecycleKey)
         statusTimer?.cancel()
         statusTimer = nil
         monitor?.stop()
@@ -132,7 +143,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 1, repeating: 2)
         timer.setEventHandler { [weak self] in
-            self?.publishStatus(ready: true)
+            guard let self, let engine = self.engine else { return }
+            guard engine.isRunning else {
+                self.statusTimer?.cancel()
+                SharedLog.append("诊断", "核心已退出，取消 VPN 以释放网络", source: .tunnel)
+                self.cancelTunnelWithError(TunnelError.invalid("转发核心意外退出"))
+                return
+            }
+            self.publishStatus(ready: true)
+            self.diagnosticTicks += 1
+            if self.diagnosticTicks == 1 || self.diagnosticTicks % 5 == 0 {
+                let stats = engine.stats()
+                let socks = self.socks?.snapshot()
+                var usage = rusage()
+                let peak = getrusage(RUSAGE_SELF, &usage) == 0 ? Int(usage.ru_maxrss) / (1024 * 1024) : -1
+                SharedLog.append("诊断", "进程 \(ProcessInfo.processInfo.processIdentifier) 存活；峰值驻留 \(peak) MiB；TUN 发/收 \(stats.txPackets)/\(stats.rxPackets)；SOCKS 接入/认证 \(socks?.accepted ?? 0)/\(socks?.authenticated ?? 0)", source: .tunnel)
+            }
         }
         timer.resume()
         statusTimer = timer
