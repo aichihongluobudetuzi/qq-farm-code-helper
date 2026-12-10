@@ -144,8 +144,60 @@ func run() throws {
     print("PASS malformed datagrams rejected; relay remains usable")
 }
 
+
+func waitUntil(_ message: String, timeout: TimeInterval = 2, condition: () -> Bool) throws {
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    while !condition() {
+        try check(ProcessInfo.processInfo.systemUptime < deadline, message)
+        usleep(10_000)
+    }
+}
+
+func testAssociationLifecycle() throws {
+    guard let relay = UdpRelay(maxAssociations: 2, idleTimeout: 0.5) else {
+        throw TestFailure(description: "bounded relay could not start")
+    }
+    defer { relay.stop() }
+    let server = try TestSocket(family: AF_INET)
+    let clients = try (0..<3).map { _ in try TestSocket(family: AF_INET) }
+    let payload: [UInt8] = [17, 0, 255]
+    for index in 0..<2 {
+        try roundTrip(relay: relay, client: clients[index], server: server,
+                      header: server.addressHeader, payload: payload, label: "Association \(index)")
+    }
+    try check(relay.snapshot().associations == 2, "association count should reach limit")
+    try clients[2].send([0, 0, 0] + server.addressHeader + payload, toRelay: relay.port)
+    try waitUntil("association cap was not enforced") { relay.snapshot().rejected == 1 }
+    try check(relay.snapshot().associations == 2, "association limit exceeded")
+    try check(!server.readable(timeout: 30), "overflow association reached upstream")
+    // No incoming traffic is needed: the timer must release idle associations.
+    try waitUntil("idle associations were not expired") { relay.snapshot().associations == 0 }
+    try check(relay.snapshot().expired == 2, "expired association count incorrect")
+    try roundTrip(relay: relay, client: clients[2], server: server,
+                  header: server.addressHeader, payload: payload, label: "Association after expiry")
+
+    // Exercise cancellation while packets are queued, then allocate a replacement
+    // relay while old cancel handlers may still be pending (descriptor reuse).
+    for _ in 0..<64 {
+        try clients[2].send([0, 0, 0] + server.addressHeader + payload, toRelay: relay.port)
+    }
+    relay.stop()
+    relay.stop()
+    try check(!relay.snapshot().active && relay.snapshot().associations == 0,
+              "stop did not clear associations synchronously")
+    guard let replacement = UdpRelay(maxAssociations: 1, idleTimeout: 1) else {
+        throw TestFailure(description: "replacement relay could not start")
+    }
+    defer { replacement.stop() }
+    let newServer = try TestSocket(family: AF_INET)
+    try roundTrip(relay: replacement, client: clients[0], server: newServer,
+                  header: newServer.addressHeader, payload: payload, label: "Relay after concurrent stop")
+    print("PASS association cap, idle expiry and idempotent stop")
+}
+
 do {
     try run()
+    try testAssociationLifecycle()
 } catch {
     fputs("UDP relay integration FAILED: \(error)\n", stderr)
     exit(1)
