@@ -44,68 +44,6 @@ final class SocksStats: @unchecked Sendable {
     }
 }
 
-final class ConnectionReader {
-    private let connection: NWConnection
-    private var buffer = Data()
-
-    init(_ connection: NWConnection) { self.connection = connection }
-
-    func readExact(_ count: Int) async throws -> Data {
-        while buffer.count < count {
-            guard let chunk = try await connection.readChunk(maximumLength: max(4096, count)) else {
-                throw TunnelError.closed
-            }
-            buffer.append(chunk)
-        }
-        let result = buffer.prefix(count)
-        buffer.removeFirst(count)
-        return Data(result)
-    }
-
-    func takeBuffered() -> Data {
-        let data = buffer
-        buffer.removeAll()
-        return data
-    }
-
-    struct HelloData {
-        let result: TlsHelloResult
-        let consumed: Data
-        let extra: Data
-    }
-
-    func readHello(maximum: Int = 65536) async throws -> HelloData {
-        var data = takeBuffered()
-        while true {
-            let parsed = TlsHelloParser.parse(data)
-            switch parsed {
-            case .needMore:
-                if data.count >= maximum {
-                    return HelloData(result: .notTLS(consumed: data.count), consumed: data, extra: Data())
-                }
-                guard let chunk = try await connection.readChunk(maximumLength: 16384) else {
-                    throw TunnelError.closed
-                }
-                data.append(chunk)
-            case .notTLS(let consumed):
-                let count = min(max(consumed, 0), data.count)
-                return HelloData(
-                    result: parsed,
-                    consumed: data.subdata(in: 0..<count),
-                    extra: data.subdata(in: count..<data.count)
-                )
-            case .parsed(let consumed, _):
-                let count = min(max(consumed, 0), data.count)
-                return HelloData(
-                    result: parsed,
-                    consumed: data.subdata(in: 0..<count),
-                    extra: data.subdata(in: count..<data.count)
-                )
-            }
-        }
-    }
-}
-
 final class Socks5Session: @unchecked Sendable {
     private let client: NWConnection
     private let reader: ConnectionReader
