@@ -34,6 +34,7 @@ echo "Packaged $OUT_ABS"
 case "$OUT_ABS" in
   *-unsigned.ipa)
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    bash "$SCRIPT_DIR/test-udp-relay.sh"
     python3 "$SCRIPT_DIR/package-trollstore.py" "$APP" "${OUT_ABS%-unsigned.ipa}-trollstore.ipa"
     ;;
 esac
