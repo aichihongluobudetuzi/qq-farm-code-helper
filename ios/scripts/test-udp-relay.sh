@@ -9,3 +9,4 @@ xcrun swiftc -swift-version 5 \
   "$ROOT/tests/UdpRelay/main.swift" \
   -o "$STAGE/test-udp-relay"
 "$STAGE/test-udp-relay"
+bash "$ROOT/scripts/test-connection-reader.sh"
