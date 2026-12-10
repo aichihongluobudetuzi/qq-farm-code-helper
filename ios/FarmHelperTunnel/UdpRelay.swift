@@ -100,7 +100,9 @@ final class UdpRelay: @unchecked Sendable {
     }
 
     private func handle(_ datagram: [UInt8], client: sockaddr_storage, clientLength: socklen_t) {
-        guard datagram[0] == 5, datagram[1] == 0, datagram[2] == 0 else { return }
+        // RFC 1928 UDP starts with RSV(2) + FRAG(1), all zero for an unfragmented
+        // packet. Unlike the TCP handshake, there is no SOCKS version byte here.
+        guard datagram[0] == 0, datagram[1] == 0, datagram[2] == 0 else { return }
         let atyp = datagram[3]
         var offset = 4
         let family: Int32
