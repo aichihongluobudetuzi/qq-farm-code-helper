@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Packages an already-built .app into an .ipa (Payload/Name.app).
+# An -unsigned.ipa output also produces a separate -trollstore.ipa with VPN entitlements.
 # Usage: package-ipa.sh <App.app> <output.ipa>
 set -euo pipefail
 
@@ -27,3 +28,12 @@ rm -f "$OUT_ABS"
 
 [ -f "$OUT_ABS" ] || { echo "IPA was not created: $OUT_ABS" >&2; exit 1; }
 echo "Packaged $OUT_ABS"
+
+# The existing workflow collects both variants. A TrollStore output does not
+# match this suffix, so package-trollstore.py can call this script without recursion.
+case "$OUT_ABS" in
+  *-unsigned.ipa)
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    python3 "$SCRIPT_DIR/package-trollstore.py" "$APP" "${OUT_ABS%-unsigned.ipa}-trollstore.ipa"
+    ;;
+esac
