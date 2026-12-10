@@ -85,16 +85,17 @@ final class TunnelManager: @unchecked Sendable {
         let tunnelProfile = appex.appendingPathComponent("embedded.mobileprovision")
         let hasAppProfile = FileManager.default.fileExists(atPath: appProfile.path)
         let hasTunnelProfile = FileManager.default.fileExists(atPath: tunnelProfile.path)
-        if !hasAppProfile || !hasTunnelProfile {
+        if (!hasAppProfile || !hasTunnelProfile)
+            && Bundle.main.object(forInfoDictionaryKey: "FarmHelperTrollStoreBuild") as? Bool != true {
             SharedLog.append(
                 "VPN",
-                "签名诊断：未找到 App 或扩展的 embedded.mobileprovision；未签名/重签不完整的安装包会被 Network Extension 拒绝",
+                "签名诊断：未找到 App 或扩展的 embedded.mobileprovision；普通签名安装需检查两个描述文件，巨魔/越狱安装需检查主程序与扩展的实际 entitlements",
                 source: .app
             )
         }
     }
 
-    /// Translate the cryptic EPERM from NetworkExtension into the actual signing requirement.
+    /// Keep the original error details; installation methods have different signing rules.
     private static func mapStartError(_ error: Error) -> Error {
         if let tunnel = error as? TunnelError { return tunnel }
         let ns = error as NSError
@@ -106,13 +107,11 @@ final class TunnelManager: @unchecked Sendable {
 
         if permissionDenied {
             return TunnelError.invalid("""
-            系统拒绝创建或启动 VPN（permission denied）。这是安装包的签名/描述文件权限问题，不是服务器或抓包证书问题。
-            1. 必须使用付费 Apple Developer 账号；免费个人团队不能使用 Network Extension。
-            2. 主 App（io.github.ccpopy.farmhelper）和扩展（io.github.ccpopy.farmhelper.tunnel）的 Provisioning Profile 都必须启用 Network Extensions（packet-tunnel-provider）。
-            3. 两个描述文件都必须包含 App Group group.io.github.ccpopy.farmhelper 和共享 Keychain 组 io.github.ccpopy.farmhelper。
-            4. 启用能力后要重新生成描述文件；旧描述文件会继续返回 permission denied。
-            5. 用 codesign -d --entitlements :- 检查主 App 与 .appex 都包含 com.apple.developer.networking.networkextension。
-            6. 删除旧 App 和系统 VPN 配置后重装；不要直接安装 unsigned IPA，也不要用 TrollStore、免费签名或没有 Network Extension 能力的描述文件。
+            系统拒绝创建或启动 VPN（permission denied）。请检查主 App 和 VPN 扩展的实际签名权限，以及设备对扩展的支持。
+            普通签名安装：主 App 与扩展需使用同一 Team 的有效描述文件，包含 Network Extension（packet-tunnel-provider）、App Group 和共享 Keychain 权限。
+            巨魔 / 越狱白巨魔安装：请使用带完整 entitlements 的 trollstore IPA；仅给 unsigned IPA 补普通签名不会自动获得 VPN 权限。白巨魔还依赖当前越狱环境支持扩展运行。
+            两者的 App Group 与共享 Keychain 标识必须一致。若已有旧的农场助手 VPN 配置，可先停止 VPN，在系统设置中移除旧配置后重新允许添加。
+            错误域：\(ns.domain) / 错误代码：\(ns.code)
             """)
         }
 
