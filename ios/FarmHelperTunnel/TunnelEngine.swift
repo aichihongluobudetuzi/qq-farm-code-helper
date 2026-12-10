@@ -6,15 +6,24 @@ import NetworkExtension
 /// Bridges NEPacketTunnelFlow packets to hev-socks5-tunnel through a socketpair. hev's Apple
 /// tunnel handler expects a 4-byte big-endian address family before each IP packet.
 final class TunnelEngine: @unchecked Sendable {
+    private static let coreLock = NSLock()
+    private static var coreOwner: UUID?
+    private let coreToken = UUID()
+    private let workerDone = DispatchGroup()
     private let packetFlow: NEPacketTunnelFlow
     private let config: Data
     private let queue = DispatchQueue(label: "io.github.ccpopy.farmhelper.tunnel", qos: .userInitiated)
     private var tunFD: Int32 = -1
     private var bridgeFD: Int32 = -1
     private var source: DispatchSourceRead?
-    private var running = false
-    private var pendingInput = 0
-    private let maxPendingInput = 4096
+    private let stateLock = NSLock()
+    private var runningValue = false
+    private var running: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return runningValue }
+        set { stateLock.lock(); runningValue = newValue; stateLock.unlock() }
+    }
+    var isRunning: Bool { running }
+    private let queueKey = DispatchSpecificKey<UInt8>()
 
     init(socksPort: UInt16, password: String, mtu: Int, packetFlow: NEPacketTunnelFlow) {
         self.packetFlow = packetFlow
@@ -35,19 +44,31 @@ final class TunnelEngine: @unchecked Sendable {
           log-file: null
           task-stack-size: 36864
           tcp-buffer-size: 16384
-          udp-recv-buffer-size: 524288
-          udp-copy-buffer-nums: 20
-          max-session-count: 1200
-          connect-timeout: 10
-          tcp-read-write-timeout: 86400
-          udp-read-write-timeout: 86400
+          udp-recv-buffer-size: 65536
+          udp-copy-buffer-nums: 4
+          max-session-count: 128
+          # hev timeout values are milliseconds.
+          connect-timeout: 10000
+          tcp-read-write-timeout: 300000
+          udp-read-write-timeout: 60000
         """
         self.config = Data(text.utf8)
+        queue.setSpecific(key: queueKey, value: 1)
     }
 
     func start() throws {
+        Self.coreLock.lock()
+        guard Self.coreOwner == nil else {
+            Self.coreLock.unlock()
+            throw TunnelError.invalid("上次转发核心仍在退出，请稍后重试")
+        }
+        Self.coreOwner = coreToken
+        Self.coreLock.unlock()
         var descriptors = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &descriptors) == 0 else {
+            Self.coreLock.lock()
+            Self.coreOwner = nil
+            Self.coreLock.unlock()
             throw TunnelError.socket("socketpair 创建失败")
         }
         tunFD = descriptors[0]
@@ -61,26 +82,48 @@ final class TunnelEngine: @unchecked Sendable {
 
         let config = self.config
         let fd = self.tunFD
+        let token = coreToken
+        let done = workerDone
+        done.enter()
         Thread.detachNewThread { [weak self] in
-            let result = config.withUnsafeBytes { raw -> Int32 in
-                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
-                return hev_socks5_tunnel_main_from_str(base, UInt32(raw.count), fd)
+            defer { done.leave() }
+            let result: Int32
+            if self?.running == true {
+                result = config.withUnsafeBytes { raw -> Int32 in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                    return hev_socks5_tunnel_main_from_str(base, UInt32(raw.count), fd)
+                }
+            } else {
+                result = 0
             }
+            close(fd) // The core must finish using its descriptor before it is closed.
             self?.running = false
+            Self.coreLock.lock()
+            if Self.coreOwner == token { Self.coreOwner = nil }
+            Self.coreLock.unlock()
             SharedLog.append("VPN", "转发核心已退出（\(result)）", source: .tunnel)
         }
     }
 
     func stop() {
-        guard running || tunFD >= 0 else { return }
-        running = false
-        hev_socks5_tunnel_quit()
-        source?.cancel()
-        source = nil
-        if bridgeFD >= 0 { close(bridgeFD) }
-        if tunFD >= 0 { close(tunFD) }
-        bridgeFD = -1
-        tunFD = -1
+        let cleanup = {
+            guard self.running || self.tunFD >= 0 else { return }
+            self.running = false
+            Self.coreLock.lock()
+            if Self.coreOwner == self.coreToken { hev_socks5_tunnel_quit() }
+            Self.coreLock.unlock()
+            self.source?.cancel()
+            self.source = nil
+            self.bridgeFD = -1
+            // The worker owns closing tunFD after hev returns; closing it here
+            // could make the core access a descriptor reused by a new socket.
+            self.tunFD = -1
+        }
+        if DispatchQueue.getSpecific(key: queueKey) != nil { cleanup() }
+        else { queue.sync(execute: cleanup) }
+        if workerDone.wait(timeout: .now() + 2) == .timedOut {
+            SharedLog.append("诊断", "转发核心退出超过 2 秒，阻止新核心并发启动", source: .tunnel)
+        }
     }
 
     func stats() -> (txPackets: UInt64, txBytes: UInt64, rxPackets: UInt64, rxBytes: UInt64) {
@@ -94,16 +137,16 @@ final class TunnelEngine: @unchecked Sendable {
 
     private func startPacketRead() {
         packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self, self.running else { return }
-            for (index, packet) in packets.enumerated() {
-                let family = index < protocols.count ? protocols[index].int32Value : AF_INET
-                guard family == AF_INET || family == AF_INET6 else { continue }
-                if self.pendingInput >= self.maxPendingInput { continue }
-                self.pendingInput += 1
-                self.writePacket(packet, family: family)
-                self.pendingInput = max(0, self.pendingInput - 1)
+            guard let self else { return }
+            self.queue.async {
+                guard self.running else { return }
+                for (index, packet) in packets.enumerated() {
+                    let family = index < protocols.count ? protocols[index].int32Value : AF_INET
+                    guard family == AF_INET || family == AF_INET6 else { continue }
+                    self.writePacket(packet, family: family)
+                }
+                if self.running { self.startPacketRead() }
             }
-            if self.running { self.startPacketRead() }
         }
     }
 
@@ -126,18 +169,22 @@ final class TunnelEngine: @unchecked Sendable {
     }
 
     private func startReadLoop() {
-        let readSource = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: queue)
+        let fd = bridgeFD
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         readSource.setEventHandler { [weak self] in self?.drainOutput() }
+        readSource.setCancelHandler { close(fd) }
         readSource.resume()
         source = readSource
     }
 
     private func drainOutput() {
         var buffer = [UInt8](repeating: 0, count: 65536)
-        while running {
+        for _ in 0..<64 {
+            guard running else { break }
             let count = read(bridgeFD, &buffer, buffer.count)
             if count > 4 {
-                let family = buffer.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+                let family = buffer.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                guard family == UInt32(AF_INET) || family == UInt32(AF_INET6) else { continue }
                 let payload = Data(buffer[4..<count])
                 let protocolNumber = NSNumber(value: Int32(bitPattern: family))
                 packetFlow.writePackets([payload], withProtocols: [protocolNumber])
@@ -150,7 +197,7 @@ final class TunnelEngine: @unchecked Sendable {
     }
 
     private func tuneSocket(_ fd: Int32) {
-        var size: Int32 = 4 * 1024 * 1024
+        var size: Int32 = 256 * 1024
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
     }
