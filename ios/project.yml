@@ -28,9 +28,10 @@ targets:
           - "Info.plist"
           - "Resources/**"
       - path: Shared
-    resources:
       - path: FarmHelper/Resources
+        buildPhase: resources
       - path: Config/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.ccpopy.farmhelper
@@ -54,8 +55,8 @@ targets:
         excludes:
           - "Info.plist"
       - path: Shared
-    resources:
       - path: Config/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.ccpopy.farmhelper.tunnel
