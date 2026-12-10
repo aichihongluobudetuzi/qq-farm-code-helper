@@ -5,7 +5,12 @@ import Foundation
 /// each client association is identified by its loopback source address.
 final class UdpRelay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.github.ccpopy.farmhelper.udp", qos: .userInitiated)
-    private let lock = NSLock()
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    private let maxAssociations: Int
+    private let idleTimeout: TimeInterval
+    private var expiryTimer: DispatchSourceTimer?
+    private var rejectedAssociations = 0
+    private var expiredAssociations = 0
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
     private var active = true
@@ -18,6 +23,7 @@ final class UdpRelay: @unchecked Sendable {
         var client: sockaddr_storage
         var clientLength: socklen_t
         var source: DispatchSourceRead?
+        var lastActivity = ProcessInfo.processInfo.systemUptime
 
         init(fd: Int32, family: Int32, client: sockaddr_storage, clientLength: socklen_t) {
             self.fd = fd
@@ -27,7 +33,11 @@ final class UdpRelay: @unchecked Sendable {
         }
     }
 
-    init?() {
+    init?(maxAssociations: Int = 128, idleTimeout: TimeInterval = 60) {
+        guard maxAssociations > 0, idleTimeout > 0, idleTimeout.isFinite else { return nil }
+        self.maxAssociations = maxAssociations
+        self.idleTimeout = idleTimeout
+        queue.setSpecific(key: queueKey, value: 1)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         var address = sockaddr_in()
@@ -64,28 +74,60 @@ final class UdpRelay: @unchecked Sendable {
         setNonBlocking(fd)
         let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         readSource.setEventHandler { [weak self] in self?.drainIncoming() }
+        readSource.setCancelHandler { close(fd) }
         readSource.resume()
         source = readSource
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let interval = min(1, max(0.01, idleTimeout / 2))
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler { [weak self] in self?.expireIdleAssociations() }
+        expiryTimer = timer
+        timer.resume()
+    }
+
+    // All descriptor ownership and association state belongs to queue. Cancellation
+    // handlers close descriptors only after any in-flight source handler returns.
+    private func onQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return body() }
+        return queue.sync(execute: body)
+    }
+
+    func snapshot() -> (associations: Int, rejected: Int, expired: Int, active: Bool) {
+        onQueue { (outgoing.count, rejectedAssociations, expiredAssociations, active) }
     }
 
     func stop() {
-        lock.lock()
-        active = false
-        let fds = outgoing.values.map(\.fd)
-        let sources = outgoing.values.compactMap(\.source)
-        outgoing.removeAll()
-        lock.unlock()
-        sources.forEach { $0.cancel() }
-        fds.forEach { close($0) }
-        source?.cancel()
-        source = nil
-        if listenFD >= 0 { close(listenFD) }
-        listenFD = -1
+        onQueue {
+            guard active else { return }
+            active = false
+            expiryTimer?.cancel()
+            expiryTimer = nil
+            let associations = Array(outgoing.values)
+            outgoing.removeAll()
+            associations.forEach { $0.source?.cancel() }
+            source?.cancel()
+            source = nil
+            listenFD = -1
+        }
+    }
+
+    deinit { stop() }
+
+    private func expireIdleAssociations() {
+        guard active else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let expired = outgoing.filter { now - $0.value.lastActivity >= idleTimeout }.map(\.key)
+        for key in expired {
+            outgoing.removeValue(forKey: key)?.source?.cancel()
+            expiredAssociations += 1
+        }
     }
 
     private func drainIncoming() {
         var buffer = [UInt8](repeating: 0, count: 65535)
-        while active {
+        // Bound each event so expiry, snapshot and stop cannot starve under load.
+        for _ in 0..<64 {
+            guard active else { break }
             var client = sockaddr_storage()
             var clientLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let count = withUnsafeMutablePointer(to: &client) { pointer in
@@ -182,12 +224,16 @@ final class UdpRelay: @unchecked Sendable {
     }
 
     private func outboundSocket(key: String, family: Int32, client: sockaddr_storage, clientLength: socklen_t) -> Outbound? {
-        lock.lock()
+        guard active else { return nil }
+        expireIdleAssociations()
         if let existing = outgoing[key] {
-            lock.unlock()
+            existing.lastActivity = ProcessInfo.processInfo.systemUptime
             return existing
         }
-        lock.unlock()
+        guard outgoing.count < maxAssociations else {
+            rejectedAssociations += 1
+            return nil
+        }
 
         let fd = socket(family, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
@@ -198,24 +244,18 @@ final class UdpRelay: @unchecked Sendable {
             guard let self, let outbound else { return }
             self.drainOutbound(outbound)
         }
-        readSource.resume()
+        readSource.setCancelHandler { close(fd) }
         outbound.source = readSource
-
-        lock.lock()
-        if let existing = outgoing[key] {
-            lock.unlock()
-            readSource.cancel()
-            close(fd)
-            return existing
-        }
         outgoing[key] = outbound
-        lock.unlock()
+        readSource.resume()
         return outbound
     }
 
     private func drainOutbound(_ outbound: Outbound) {
         var buffer = [UInt8](repeating: 0, count: 65535)
-        while active {
+        // Bound each event so expiry, snapshot and stop cannot starve under load.
+        for _ in 0..<64 {
+            guard active else { break }
             var sourceAddress = sockaddr_storage()
             var sourceLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let count = withUnsafeMutablePointer(to: &sourceAddress) { pointer in
@@ -225,6 +265,7 @@ final class UdpRelay: @unchecked Sendable {
             }
             if count < 0 { break }
             guard count > 0 else { continue }
+            outbound.lastActivity = ProcessInfo.processInfo.systemUptime
             var header = Data([0, 0, 0])
             if outbound.family == AF_INET {
                 header.append(1)
@@ -237,11 +278,8 @@ final class UdpRelay: @unchecked Sendable {
                     header.append(contentsOf: raw[8..<24])
                 }
             }
-            let sourcePort: UInt16
-            if outbound.family == AF_INET {
-                sourcePort = withUnsafeBytes(of: &sourceAddress) { $0.load(fromByteOffset: 2, as: UInt16.self).bigEndian }
-            } else {
-                sourcePort = withUnsafeBytes(of: &sourceAddress) { $0.load(fromByteOffset: 2, as: UInt16.self).bigEndian }
+            let sourcePort = withUnsafeBytes(of: sourceAddress) { raw in
+                UInt16(raw[2]) << 8 | UInt16(raw[3])
             }
             header.append(UInt8(sourcePort >> 8))
             header.append(UInt8(sourcePort & 0xff))
@@ -256,9 +294,12 @@ final class UdpRelay: @unchecked Sendable {
     }
 
     private func endpointKey(family: Int32, client: sockaddr_storage) -> String {
-        let length = family == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size
+        // The listener is IPv4 even when the remote destination is IPv6.
+        // Encode the destination family explicitly rather than inferring it from
+        // how many bytes of the client's sockaddr happen to be included.
+        let length = MemoryLayout<sockaddr_in>.size
         return withUnsafeBytes(of: client) { raw -> String in
-            Data(raw.prefix(length)).base64EncodedString()
+            "\(family):" + Data(raw.prefix(length)).base64EncodedString()
         }
     }
 
