@@ -19,14 +19,17 @@
 # iOS / 白巨魔（TrollStore Lite）交付
 
 - iOS 包不在设备上构建：本机没有 `xcodebuild`、`xcodegen`、Swift 工具链和 `curl`。构建由
-  `.github/workflows/ios.yml`（macos-15）完成，产出 `*-unsigned.ipa`、`-dSYMs.zip`、`SHA256SUMS.txt`。
-- 工作流里没有 TrollStore/ldid 步骤：`ios.yml` 只有导入证书 + `codesign` 的常规签名路径
-  （`ios/scripts/sign-ipa.sh`）。白巨魔包两条路：
-  1. macOS：`ios/scripts/package-trollstore.py <FarmHelper.app> <out.ipa>`，用 `/usr/bin/codesign` 假签；
+  `.github/workflows/ios.yml`（macos-15）完成，流程 `build-hev.sh` → `xcodegen generate` →
+  `build-archive.sh`（未签名归档）→ `test-udp-relay.sh` → `package-trollstore.py`，
+  唯一产物是 `FarmHelper-ios-vX.Y.Z-trollstore.ipa`（`ios-trollstore` artifact）。
+- 该工作流不导入 Apple 证书、不产 `-unsigned.ipa`、不产 `-dSYMs.zip` / `SHA256SUMS.txt`：
+  自用只需要白巨魔假签包。需要临时重签时才手动跑 `ios/scripts/package-ipa.sh`（仍会生成 unsigned）。
+- 白巨魔包两条路：
+  1. macOS/CI：`ios/scripts/package-trollstore.py <FarmHelper.app> <out.ipa>`，用 `/usr/bin/codesign` 假签；
   2. 设备上：`ios/scripts/trollstore-sign.sh <FarmHelper.app> <out.ipa>`，用 `ldid -S` 假签，
-     从 `-unsigned.ipa` 解出 `Payload/FarmHelper.app` 直接跑。两条都复用 `ios/Config/*.entitlements`，
+     从任意已解出的 `Payload/FarmHelper.app` 直接跑。两条都复用 `ios/Config/*.entitlements`，
      只把 `$(AppIdentifierPrefix)` 展开成 `TROLLTROLL.`。
-- 交付物命名：`FarmHelper-ios-vX.Y.Z-trollstore.ipa`（白巨魔）、`-unsigned.ipa`（自备证书重签）。
+- 交付物命名：只保留 `FarmHelper-ios-vX.Y.Z-trollstore.ipa`（白巨魔）。
 - 假签身份（`ldid -e <Mach-O>` 可核对）：`application-identifier=TROLLTROLL.io.github.ccpopy.farmhelper[.tunnel]`、
   `com.apple.developer.team-identifier=TROLLTROLL`、`com.apple.developer.networking.networkextension=[packet-tunnel-provider]`、
   `com.apple.security.application-groups=[group.io.github.ccpopy.farmhelper]`、
