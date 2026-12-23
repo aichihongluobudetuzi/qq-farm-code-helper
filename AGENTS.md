@@ -15,3 +15,27 @@
   调整证书存储时须兼容现有数据；更新验收比较 CA 指纹，并确认系统仍安装同一张证书。
 - 不为测试随意更改版本或发布 Release。不要在日志、测试输出或 Git 中留下真实 Code、Token、好友 GID 或抓包材料。
 - `qq-farm-bot` 后台改动在用户指定的 main 分支处理；不要把后台源码混入此 Android 仓库。
+
+# iOS / 白巨魔（TrollStore Lite）交付
+
+- iOS 包不在设备上构建：本机没有 `xcodebuild`、`xcodegen`、Swift 工具链和 `curl`。构建由
+  `.github/workflows/ios.yml`（macos-15）完成，产出 `*-unsigned.ipa`、`-dSYMs.zip`、`SHA256SUMS.txt`。
+- 工作流里没有 TrollStore/ldid 步骤：`ios.yml` 只有导入证书 + `codesign` 的常规签名路径
+  （`ios/scripts/sign-ipa.sh`）。白巨魔包两条路：
+  1. macOS：`ios/scripts/package-trollstore.py <FarmHelper.app> <out.ipa>`，用 `/usr/bin/codesign` 假签；
+  2. 设备上：`ios/scripts/trollstore-sign.sh <FarmHelper.app> <out.ipa>`，用 `ldid -S` 假签，
+     从 `-unsigned.ipa` 解出 `Payload/FarmHelper.app` 直接跑。两条都复用 `ios/Config/*.entitlements`，
+     只把 `$(AppIdentifierPrefix)` 展开成 `TROLLTROLL.`。
+- 交付物命名：`FarmHelper-ios-vX.Y.Z-trollstore.ipa`（白巨魔）、`-unsigned.ipa`（自备证书重签）。
+- 假签身份（`ldid -e <Mach-O>` 可核对）：`application-identifier=TROLLTROLL.io.github.ccpopy.farmhelper[.tunnel]`、
+  `com.apple.developer.team-identifier=TROLLTROLL`、`com.apple.developer.networking.networkextension=[packet-tunnel-provider]`、
+  `com.apple.security.application-groups=[group.io.github.ccpopy.farmhelper]`、
+  `keychain-access-groups=[TROLLTROLL.io.github.ccpopy.farmhelper]`。主应用与
+  `PlugIns/FarmHelperTunnel.appex` 都要签，漏了扩展就起不了隧道。
+- 安装：`icli url open "apple-magnifier://install?url=<percent-encoded ipa url>"`（TrollStore Lite 的
+  URL scheme 是 `apple-magnifier`，bundle id `com.pond.boat`）；装完 `icli app info io.github.ccpopy.farmhelper`
+  核对 version / build / entitlements / `group_containers`。覆盖安装保留数据与已装抓包 CA。
+- `ios/README.md` 中“TrollStore 会 permission denied”说的是非越狱的纯假签名场景；本机 roothide 白巨魔 2.1.1
+  上假签包能拿到 Network Extension 权限。
+- 界面验证以 `apelin_screen_capture` 截图为准：`apelin_screen_read_tree` 对 TrollStore Lite 常只返回一层帧率浮层。
+- 设备上 `python3`、`ldid`、`zip` 自带，`/usr/libexec/PlistBuddy` 不存在，脚本里改用 `plistlib`。

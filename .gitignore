@@ -5,6 +5,8 @@
 /output/
 /outputs/
 /work/
+/downloads/
+*.ipa
 /.playwright-cli/
 settings.json
 system-proxy-backup.json
