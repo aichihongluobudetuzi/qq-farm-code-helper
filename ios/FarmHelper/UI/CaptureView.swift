@@ -218,6 +218,7 @@ struct CaptureView: View {
                         .buttonStyle(CompactButtonStyle(tint: Theme.danger, background: Theme.dangerSoft))
                         .disabled(model.busy)
                     }
+                    ResultCopyButtons(code: capture.code, ownGid: capture.ownGid, friendGids: capture.gids.isEmpty ? capture.consumedGids : capture.gids)
                 }
                 .padding(16)
             }
@@ -348,5 +349,46 @@ struct QuickPanelView: View {
         }
         .padding(20)
         .background(Theme.background)
+    }
+}
+
+private struct ResultCopyButtons: View {
+    let code: String
+    let ownGid: String
+    let friendGids: [String]
+    @State private var nickname = ""
+    @State private var feedback = ""
+
+    private var name: String { nickname.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func copy(_ value: String, label: String) {
+        UIPasteboard.general.setItems([["public.utf8-plain-text": value]], options: [.localOnly: true])
+        feedback = "复制成功：" + label
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            DividerLine()
+            Button("复制 Code") { copy(code, label: "Code") }
+                .buttonStyle(TonalButtonStyle())
+                .disabled(code.isEmpty)
+                .opacity(code.isEmpty ? 0.45 : 1)
+            TextField("我的昵称（仅用于复制）", text: $nickname)
+                .autocorrectionDisabled()
+            Button("复制昵称＋GID") { copy(name + " " + ownGid, label: "昵称＋GID") }
+                .buttonStyle(TonalButtonStyle())
+                .disabled(name.isEmpty || ownGid.isEmpty)
+                .opacity(name.isEmpty || ownGid.isEmpty ? 0.45 : 1)
+            Button("仅复制好友 GID（\(friendGids.count)）") {
+                copy(friendGids.joined(separator: "\n"), label: "好友 GID")
+            }
+            .buttonStyle(TonalButtonStyle())
+            .disabled(friendGids.isEmpty)
+            .opacity(friendGids.isEmpty ? 0.45 : 1)
+            if !feedback.isEmpty {
+                Text(feedback).font(.footnote).foregroundStyle(.green)
+            }
+        }
+        .onChange(of: code) { _ in feedback = "" }
     }
 }
